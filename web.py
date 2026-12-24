@@ -6,9 +6,12 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import uuid
 import time
 import webbrowser
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -24,12 +27,12 @@ SENSITIVE_KEYS = {"password", "token", "cipherkey", "cipherkeyencrypted"}
 
 # 面板自产的"发送素材"：work_dir 已被 .gitignore 忽略，不污染仓库。
 SEND_DIR = os.path.join(BASE_DIR, "work_dir", "web_send")
-DRILL_FIXTURE = os.path.join(SEND_DIR, "dry_home_drill.json")
 
-RUN = {"proc": None, "buf": [], "lock": threading.Lock()}  # 执行日志占位实现
-# 选项卡②最近一次成功预览对应的发送计划：/api/run 只跑它，保证"看到什么就发什么"，
-# 也避免前端（或任何本地页面）能凭任意 argv 调起 main.py。
-PLAN = {"argv": None, "dry": [], "detail": "", "cwd": BASE_DIR}
+RUN = {"proc": None, "buf": [], "lock": threading.Lock()}
+# 每个预览独享一份文件快照。运行中的子进程另持引用，避免缓存淘汰时误删。
+PLAN_LIMIT = 32
+PLANS = {}
+PLAN_LOCK = threading.Lock()
 
 
 # ------------------------------------------------------------------ helpers
@@ -75,7 +78,8 @@ def _source_path(rel):
 
 def _task_file_points(path):
     """tasklist 原始点列 -> ([[lon,lat],...], km)。'point' 字段格式 'lon,lat'。"""
-    j = json.load(open(path, encoding="utf-8-sig"))
+    with open(path, encoding="utf-8-sig") as stream:
+        j = json.load(stream)
     d = j.get("data") or j
     rows = d.get("pointsList") or []
     pts = [[float(x) for x in r["point"].split(",")] for r in rows]
@@ -99,14 +103,14 @@ def _dump_json(path, obj):
     return path
 
 
-def _drill_fixture():
+def _drill_fixture(directory):
     """离线演练夹具（面板自产，放宽步频/里程区间）。
 
     判据来自假服务端回包：仓库自带 dry_run_home.json 是打表夹具（raDislikes=3、
     6~7 km），拿它演练合成轨迹必被 validate_generated_route 拒；这份只压链路，
     不冒充真实任务区间（真跑的区间由 getHomeRunInfo 下发，离线无从得知）。
     """
-    return _dump_json(DRILL_FIXTURE, {
+    return _dump_json(os.path.join(directory, "dry_home_drill.json"), {
         "code": 200, "msg": "web.py offline drill fixture（放宽区间，仅演练链路）",
         "data": {"cralist": [{"id": 900001, "schoolId": "100", "raType": "T1",
                               "raRunArea": "A", "raDislikes": 0,
@@ -115,7 +119,7 @@ def _drill_fixture():
                               "runFaceStatus": "N", "points": ""}]}})
 
 
-def _plan_base(campus, task):
+def _plan_base(campus, task, directory):
     """打表回放：把所选任务表放进"独占目录"，让 -a 不可能随机选到别的表。
 
     main.py 的 -t/--task_path 交给 do_by_points_map(random_choose=True)，内部是
@@ -123,37 +127,33 @@ def _plan_base(campus, task):
     和真正发送的可能是任意一张表。故把所选表复制到只含该表的目录。
     """
     src = os.path.join(BASE_DIR, campus, task)
-    pick_dir = os.path.join(SEND_DIR, "task_pick")
-    os.makedirs(pick_dir, exist_ok=True)
-    for old in os.listdir(pick_dir):
-        os.remove(os.path.join(pick_dir, old))
+    pick_dir = os.path.join(directory, "task_pick")
+    os.mkdir(pick_dir)
     dst = os.path.join(pick_dir, task)
     shutil.copyfile(src, dst)
-    with open(src, "rb") as a, open(dst, "rb") as b:
-        if a.read() != b.read():
-            raise ValueError("任务表复制校验失败：" + _rel(dst))
-    return {"argv": ["-a", "-t", _rel(pick_dir)], "dry": ["--dry-run"], "cwd": BASE_DIR,
+    ref, km = _task_file_points(dst)
+    plan = {"argv": ["-a", "-t", _rel(pick_dir)], "dry": ["--dry-run"], "cwd": BASE_DIR,
             "detail": f"{campus}/{task} → {_rel(pick_dir)}/（单表目录，-a 不会随机选表）"}
+    return plan, ref, km
 
 
-def _plan_deform(cfg, preview_task):
+def _plan_deform(cfg, preview_task, directory):
     """合成轨迹：把预览用的 cfg 原样落盘，③只引用这一份 cfg。
 
     自检：用 CLI 的同一入口（yun_route.generate，base_dir=cfg 所在目录）复算一遍，
     与预览逐点比对；不一致就报错，而不是给出一条"看起来对"的命令。
     """
-    cfg_path = _dump_json(os.path.join(SEND_DIR, "route_cfg.json"), cfg)
+    cfg_path = _dump_json(os.path.join(directory, "route_cfg.json"), cfg)
     again = yun_route.generate(cfg_path)
     a, b = preview_task["data"]["pointsList"], again["data"]["pointsList"]
-    same = (len(a) == len(b) and a[0]["point"] == b[0]["point"]
-            and a[-1]["point"] == b[-1]["point"]
+    same = ([r["point"] for r in a] == [r["point"] for r in b]
             and (preview_task["data"]["recordMileage"], preview_task["data"]["duration"])
             == (again["data"]["recordMileage"], again["data"]["duration"]))
     if not same:
         raise ValueError("预览与命令不一致（cfg 落盘后复算结果不同）：已拒绝生成命令")
     md = again["metadata"]
     return {"argv": ["-a", "--route-config", _rel(cfg_path)],
-            "dry": ["--dry-run", "--dry-home", _rel(_drill_fixture())], "cwd": BASE_DIR,
+            "dry": ["--dry-run", "--dry-home", _rel(_drill_fixture(directory))], "cwd": BASE_DIR,
             "detail": f"{_rel(cfg_path)} ｜ {md['source']} seed={md['seed']} "
                       f"第 {md['attempt']} 次抽中 ｜ {len(b)} 点 "
                       f"{again['data']['recordMileage']:.4f} km"}
@@ -185,15 +185,37 @@ def _cadence_gate_warn(cadence):
             f"需调小 cadence_max_offset 的收缩量")
 
 
-def _set_plan(plan):
-    """把②的预览结果登记为③可执行（且唯一可执行）的计划。"""
-    PLAN["argv"] = list(plan.get("argv") or []) or None
-    PLAN["dry"] = list(plan.get("dry") or [])
-    PLAN["detail"] = plan.get("detail", "")
-    PLAN["cwd"] = plan.get("cwd", BASE_DIR)
-
-
 def build_preview(qs):
+    os.makedirs(SEND_DIR, exist_ok=True)
+    snapshot = tempfile.TemporaryDirectory(dir=SEND_DIR, prefix="preview_")
+    try:
+        result = _build_preview(qs, snapshot.name)
+    except Exception:
+        snapshot.cleanup()
+        raise
+    if "error" in result:
+        snapshot.cleanup()
+        return result
+
+    command = result["command"]
+    plan_id = command["plan_id"] = uuid.uuid4().hex
+    with PLAN_LOCK:
+        PLANS[plan_id] = (tuple(command["argv"]), tuple(command["dry"]), snapshot)
+        if len(PLANS) > PLAN_LIMIT:
+            PLANS.pop(next(iter(PLANS)))
+    return result
+
+
+def run_plan(plan_id, dry):
+    with PLAN_LOCK:
+        plan = PLANS.get(plan_id) if isinstance(plan_id, str) else None
+    if plan is None:
+        return {"error": "预览不存在或已过期，请先刷新预览。"}
+    argv, dry_args, snapshot = plan
+    return run_main(list(argv + dry_args if dry else argv), snapshot)
+
+
+def _build_preview(qs, directory):
     scheme = (qs.get("scheme") or ["base"])[0]
     if scheme == "base":
         campus = (qs.get("campus") or ["tasks_fch"])[0]
@@ -203,11 +225,11 @@ def build_preview(qs):
             return {"error": "未知校区目录: " + campus}
         if task not in meta[campus]:
             task = meta[campus][0]
-        ref, km = _task_file_points(os.path.join(BASE_DIR, campus, task))
+        command, ref, km = _plan_base(campus, task, directory)
         return {"ref": ref, "send": ref,
                 "ref_name": f"参考=即将发送：{campus}/{task}（打表原样上传）",
                 "send_name": "打表原轨迹", "send_km": round(km, 3), "note": "",
-                "command": _plan_base(campus, task), "warn": ""}
+                "command": command, "warn": ""}
 
     if scheme == "deform":
         # 轨迹合成（deform）：5.5m 弧长重采样 + 法向 OU 游走 + 二维相关漂移 +
@@ -222,7 +244,10 @@ def build_preview(qs):
             interval = int((qs.get("interval") or ["2"])[0])
         except ValueError:
             return {"error": "seed / 采样间隔必须是整数"}
-        cfg = {"source_json": src_path, "coordinate_system": "GCJ-02",
+        # 预览和 CLI 都从同一份底图快照读取，原文件后续修改不影响已显示的路线。
+        target = os.path.join(directory, "source" + os.path.splitext(src_path)[1])
+        src_path = shutil.copyfile(src_path, target)
+        cfg = {"source_json": os.path.basename(src_path), "coordinate_system": "GCJ-02",
                "seed": seed, "sample_seconds": interval}
         for key, qk, label in (("min_distance_m", "min", "最短里程"), ("max_distance_m", "max", "最长里程")):
             raw = (qs.get(qk) or [""])[0].strip()
@@ -232,14 +257,14 @@ def build_preview(qs):
                 except ValueError:
                     return {"error": f"{label}必须是数字（留空=不限制）"}
         try:
-            task = yun_route.generate_cfg(cfg, BASE_DIR)
+            task = yun_route.generate_cfg(cfg, Path(directory))
         except ValueError as exc:
             return {"error": str(exc), "window_hint": "可放宽最短/最长里程，或改 seed 重抽"}
         md, data = task["metadata"], task["data"]
         points, ref_metrics = yun_route.load_source(src_path)
         rows = data["pointsList"]
         try:
-            command = _plan_deform(cfg, task)
+            command = _plan_deform(cfg, task, directory)
         except ValueError as exc:
             return {"error": str(exc)}
         return {"ref": [[p[0], p[1]] for p in points],
@@ -292,7 +317,7 @@ def save_config(payload):
         cp.write(f)   # 已验证 config.ini 无注释，重写无损（见文件头 TODO）
 
 
-def run_main(args_list):
+def run_main(args_list, snapshot):
     with RUN["lock"]:
         if RUN["proc"] is not None and RUN["proc"].poll() is None:
             return {"error": "已有 main.py 在运行，先点停止"}
@@ -305,12 +330,13 @@ def run_main(args_list):
         RUN["proc"] = subprocess.Popen(
             cmd, cwd=BASE_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace")
-        t = threading.Thread(target=_pump, args=(RUN["proc"],), daemon=True)
+        t = threading.Thread(target=_pump, args=(RUN["proc"], snapshot), daemon=True)
         t.start()
     return {"ok": True}
 
 
-def _pump(proc):
+def _pump(proc, snapshot):
+    # 持有 TemporaryDirectory 直到 proc.wait() 返回。
     for line in proc.stdout:
         with RUN["lock"]:
             RUN["buf"].append(line)
@@ -610,7 +636,7 @@ PAGE = """<!DOCTYPE html>
 </div>
 <script>
 let offset=0, map=null, refLayer=null, sendLayer=null, meta=null, leafletOK=(typeof L!=='undefined');
-let lastPlan=null, lastWarn='';   // ②最近一次成功预览：③的命令唯一来源
+let previewSeq=0, lastPlan=null, lastWarn='';   // ②最近一次成功预览：③的命令唯一来源
 document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
   document.querySelectorAll('.tab,.pane').forEach(x=>x.classList.remove('on'));
   t.classList.add('on'); document.getElementById(t.dataset.p).classList.add('on');
@@ -667,7 +693,10 @@ async function saveCfg(){ const body={};
   const r=await j('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   document.getElementById('cfgmsg').textContent=r.ok?('保存成功 '+new Date().toLocaleTimeString()):('失败: '+(r.error||'?')); }
 
-async function preview(){ const s=document.getElementById('scheme').value;
+async function preview(){
+  const seq=++previewSeq;
+  lastPlan=null; lastWarn=''; renderCmd();
+  const s=document.getElementById('scheme').value;
   const q=new URLSearchParams({scheme:(s==='base'?'base':'deform')});
   if(s==='base'){ q.set('campus',document.getElementById('campus').value);
                   q.set('task',document.getElementById('task').value); }
@@ -678,8 +707,10 @@ async function preview(){ const s=document.getElementById('scheme').value;
          const mx=document.getElementById('deformMax').value.trim();
          if(mn) q.set('min',mn);
          if(mx) q.set('max',mx); }
-  const d=await j('/api/routes?'+q); const info=document.getElementById('pvinfo');
-  if(d.error){ lastPlan=null; lastWarn=''; renderCmd();
+  const d=await j('/api/routes?'+q).catch(()=>({error:'请求失败，请重新预览'}));
+  if(seq!==previewSeq) return;
+  const info=document.getElementById('pvinfo');
+  if(d.error){
     info.innerHTML='<b style=color:#c00>预览失败：'+d.error+'</b>'+
     (d.window_hint?'<br><span style=color:#a60>'+d.window_hint+'</span>':'');
     if(leafletOK){ refLayer.setLatLngs([]); sendLayer.setLatLngs([]); }   /* 失败即清图，③同步失效 */
@@ -711,8 +742,10 @@ async function preview(){ const s=document.getElementById('scheme').value;
   if(d.ref.length){ map.fitBounds(L.latLngBounds(d.ref.map(p=>[p[1],p[0]])).pad(0.12)); }
   sendLayer.bindTooltip(d.send_name+' · '+d.send_km+' km',{sticky:true}); }
 
-async function runMain(){ const r=await j('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({dry_run:document.getElementById('dryRun').checked})});
+async function runMain(){
+  if(!lastPlan){ alert('请先刷新预览'); return; }
+  const r=await j('/api/run',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({plan_id:lastPlan.plan_id,dry_run:document.getElementById('dryRun').checked})});
   if(r.error) alert(r.error); }
 async function killMain(){ await j('/api/run/kill',{method:'POST'}); }
 async function tick(){ try{ const d=await j('/api/log?offset='+offset);
@@ -757,10 +790,6 @@ class H(BaseHTTPRequestHandler):
                 out = build_preview(q)
             except Exception as e:
                 out = {"error": f"{type(e).__name__}: {e}"}
-            if out.get("error"):
-                _set_plan({})            # 预览失败即撤销计划：③不许再发上一次的轨迹
-            else:
-                _set_plan(out.get("command") or {})
             self._json(out)
         elif u.path == "/api/log":
             want = int((q.get("offset") or ["0"])[0])
@@ -785,7 +814,10 @@ class H(BaseHTTPRequestHandler):
         except Exception as e:
             self._json({"error": "bad json: " + str(e)})
             return
-        dry = bool((body or {}).get("dry_run", True))   # 缺省按演练处理（安全侧）
+        if not isinstance(body, dict):
+            self._json({"error": "需要 JSON 对象"})
+            return
+        dry = body.get("dry_run") is not False  # 仅显式 false 可取消演练
         if u.path == "/api/config":
             try:
                 save_config(body)
@@ -793,15 +825,8 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json({"error": str(e)})
         elif u.path == "/api/run":
-            # 只跑②登记过的计划：argv 由服务端持有，前端只能决定是否追加 --dry-run，
-            # 保证"地图上看到的那条轨迹"就是被发送的那条。
-            if not PLAN["argv"]:
-                self._json({"error": "还没有发送计划：请先在「路线预览」点一次「刷新预览」。"})
-                return
-            argv = list(PLAN["argv"])
-            if dry:
-                argv += list(PLAN["dry"])
-            self._json(run_main(argv))
+            # 前端仅指定计划编号和演练开关，命令参数始终由服务端提供。
+            self._json(run_plan(body.get("plan_id"), dry))
         elif u.path == "/api/run/kill":
             p = RUN["proc"]
             if p is not None and p.poll() is None:
