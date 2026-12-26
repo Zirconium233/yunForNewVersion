@@ -1577,13 +1577,17 @@ def main(run=True):
     if args.dry_run:
         # 评审 §3-A.5：dry-run 不登录、不探测、不 sleep、不写配置
         run_dry(cfg_path, task_path, args)
-        return
+        return 0 if run else None
+
+    if run and args.auto_run and not my_token.strip():
+        print("[配置缺失] 自动模式需要 [User] token，请先交互登录并保存令牌。")
+        return 1
 
     if not args.auto_run:
         if len(my_token) == 0:
             result = noTokenLogin(cfg_path)
             if result is None:
-                return
+                return 1 if run else None
             # 评审 P1：登录后同步内存客户端（含新学校地址），不只更新全局值
             apply_login_result(*result, conf_path=cfg_path)
 
@@ -1627,7 +1631,7 @@ def main(run=True):
                 Yun.start()
                 Yun.do_generated_route(args.generated_task)
                 Yun.finish_by_points_map()
-                return
+                return 0
             if args.auto_run:
                 print_table = 'y'
             else:
@@ -1712,8 +1716,13 @@ def main(run=True):
             raise
         print("跑步失败了，错误信息：")
         print(e)
-        input()
+        if not args.auto_run:
+            input()
+    else:
+        return 0
+    # 已捕获的错误也必须能被调用进程识别。
+    return 1
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

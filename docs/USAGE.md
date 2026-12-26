@@ -7,6 +7,10 @@
 > 只证明"构造的包与 3.6.6 反编译证据一致"，**不证明服务器接受、不证明能过人脸、
 > 不承诺任何成功率**。服务端接受性需要真实账号线上验证，当前未验证。
 
+## 命令行退出状态
+
+正常完成和离线演练成功返回 0。登录失败、业务拒绝、需要人工核验或请求异常返回非零。遇到请求状态未知时请先核对记录，避免自动重试。
+
 ## 1. 环境准备
 
 - Python 3.9+（开发验证于 3.11，仓库自带 `.venv` 不入库）
@@ -30,7 +34,7 @@ pip install opencv-python       # 可选：仅当使用 --face-video 视频源�
 
 | 键 | 说明 |
 |---|---|
-| `token` | 登录令牌。留空时 `main.py` 会询问是否账号密码登录（`tools/Login.py`） |
+| `token` | 登录令牌。留空时在线自动模式（-a）报错退出，交互模式会询问是否账号密码登录（`tools/Login.py`） |
 | `device_id` | 请求头 deviceId。真机取值为 android_id 的 SHA-256（64 位小写 hex）；Login 未配置时生成 16 位随机数——建议手工填成 64 位 hex 更接近真机 |
 | `device_name` | 请求头 deviceName / finish 体 deviceName。**真机格式为 `厂商(型号)`**，如 `Xiaomi(M2011K2C)`（RetrofitService.java:67） |
 | `sys_edition` | 系统版本名裸值，如 `14`（请求头 `sysVersion` 用它；finish 体 `sysEdition` 会自动加 `Android_` 前缀，见 §6） |
