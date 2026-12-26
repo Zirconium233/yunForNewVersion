@@ -434,13 +434,17 @@ txl 848 / 4.798、xc 728 / 4.117，与演示包逐项零偏差；`distance_m` �
 
 1. **打表方案无法锁定表**：`-a -t <目录>` 内部是 `do_by_points_map(random_choose=True)`
    → `random.choice(os.listdir(目录))`，把 `tasks_fch` 交给它就是随机发一张表。
-   面板改为把所选表复制进独占目录 `work_dir/web_send/task_pick/`（逐字节校验内容），
+   面板改为把所选表复制进独占目录 `work_dir/web_send/<预览目录>/task_pick/`（直接从副本读取预览），
    日志里的"随机选择：…"必然等于②里选的那张（实测：选 `tasks_txl/tasklist_3.json`
    → 日志 `随机选择：…\task_pick\tasklist_3.json`）。
 2. **默认 `--dry-run` 演练的是随机表**：现在命令完全由②预览决定，
-   合成方案引用落盘的 `work_dir/web_send/route_cfg.json`（只含预览用到的键），
+   合成方案引用落盘的 `work_dir/web_send/<预览目录>/route_cfg.json`（只含预览用到的键），
    落盘后还会用 CLI 同一入口（`yun_route.generate`）**复算一遍逐点比对**，
    不一致就拒绝给命令。预览失败（如区间抽不中）会清空地图并撤销命令。
+
+**多标签页**：每次预览都会复制所选任务表或底图。面板仅保留最近 32 份成功预览，已启动的面板子进程可继续使用自己的副本。
+`POST /api/run` 需要携带 `GET /api/routes` 返回的 `command.plan_id`。编号缺失、过期或面板重启后，请重新预览并复制新命令。
+预览只固定路线文件，账号配置仍以执行时为准。
 
 **顺带修掉两处**（都在 `web.py`，与本次需求相邻）：
 ① `main()` 用 `__doc__.splitlines()[0]`，文件头 docstring 被整理掉后 `python web.py`
@@ -449,7 +453,7 @@ txl 848 / 4.798、xc 728 / 4.117，与演示包逐项零偏差；`distance_m` �
 → 子进程加 `PYTHONIOENCODING=utf-8`（只改 stdio，不动 `open()` 默认值）。
 
 **dry run 勾选框**：勾上=给命令追加 `--dry-run`（合成方案还追加
-`--dry-home work_dir/web_send/dry_home_drill.json`——仓库自带的 `dry_run_home.json` 是打表
+`--dry-home work_dir/web_send/<预览目录>/dry_home_drill.json`——仓库自带的 `dry_run_home.json` 是打表
 夹具：`raDislikes=3`、6~7 km，拿它演练合成轨迹必被拒），取消勾选=真发。
 `-a` 是命令的一部分：面板无法代答控制台的"确认：[y/n]"。
 
